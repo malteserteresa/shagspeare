@@ -1,0 +1,135 @@
+# Every PR: tests. Every merge to main: tests -> arm64 image on GitHub -> deploy on the Pi's runner.
+# Same model as local-events: the Pi only pulls (nothing connects in), deploys wait for backups/updates
+# (shared lock), and a deploy that doesn't become healthy rolls back to the previous image.
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/malteserteresa/shagspeare
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # same as the Dockerfile
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install
+        run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
+      - name: Tests
+        run: pytest -q
+      - name: Compose file is valid
+        run: BARBS_TAG=ci docker compose config --quiet
+
+  build:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push (arm64 only, cached between runs)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: [self-hosted, linux, ARM64]
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEST: /home/deploy/bards-barbs
+      LOCK: /run/lock/stack-update.lock
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the Pi is ready
+        run: |
+          set -euo pipefail
+          docker info >/dev/null 2>&1 || { echo "::error::user $(id -un) cannot use docker"; exit 1; }
+          mkdir -p "$DEST"
+          # No secrets here, so the first deploy creates .env from the example.
+          if [ ! -f "$DEST/.env" ]; then cp .env.example "$DEST/.env"; chmod 600 "$DEST/.env"; fi
+
+      - name: Download the image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          # Throwaway login: an expired token left in a Docker config makes later ghcr.io pulls fail.
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          docker pull --quiet "$IMAGE:$TAG"
+
+      - name: Deploy (rolls back if not healthy)
+        run: |
+          set -euo pipefail
+          # Wait for a running backup or image update to finish: they hold the same lock.
+          [ -e "$LOCK" ] || : > "$LOCK"
+          exec 9<"$LOCK"
+          flock -w 3600 9 || { echo "::error::backup/update still running after 1 hour"; exit 1; }
+
+          cd "$DEST"
+          set_tag() {
+            if grep -q '^BARBS_TAG=' .env; then sed -i "s/^BARBS_TAG=.*/BARBS_TAG=$1/" .env
+            else echo "BARBS_TAG=$1" >> .env; fi
+          }
+          prev=$(grep -E '^BARBS_TAG=' .env | cut -d= -f2- || true)
+          if [ -f compose.yaml ]; then cp -p compose.yaml compose.yaml.prev; fi
+          cp "$GITHUB_WORKSPACE/compose.yaml" compose.yaml.new && mv compose.yaml.new compose.yaml
+          set_tag "$TAG"
+
+          if docker compose up -d --remove-orphans --wait --wait-timeout 120; then
+            echo "Deployed $TAG (previous: ${prev:-none})"
+            # Keep this image and the previous one (for rolling back by hand); remove older ones.
+            docker images "$IMAGE" --format '{{.Tag}}' | grep -vxE "$TAG|${prev:-none}" \
+              | xargs -r -I{} docker rmi "$IMAGE:{}" >/dev/null || true
+            exit 0
+          fi
+
+          echo "::error::bards-barbs did not become healthy: rolling back to ${prev:-nothing}"
+          docker compose logs --tail 60 barbs || true
+          if [ -f compose.yaml.prev ]; then mv compose.yaml.prev compose.yaml; fi
+          if [ -n "$prev" ]; then
+            set_tag "$prev"
+            docker compose up -d --wait --wait-timeout 120 || echo "::error::rollback did not become healthy either"
+          fi
+          exit 1

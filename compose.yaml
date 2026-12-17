@@ -1,0 +1,32 @@
+# Own Compose project, in /home/deploy/bards-barbs on the Pi. Deployed by .github/workflows/ci-cd.yml:
+# the image is built on GitHub, tagged with the git commit, and BARBS_TAG in .env is set by the deploy.
+# Does not join deploy_cloudnet, so cloudflared can't route to it: home network and Tailscale only.
+name: bards-barbs
+
+services:
+  barbs:
+    image: ghcr.io/malteserteresa/shagspeare:${BARBS_TAG:?set by the deploy workflow in .env}
+    container_name: bards-barbs
+    restart: unless-stopped
+    ports:
+      # All IPv4 interfaces = the home network and Tailscale (same reasoning as the events app).
+      - "0.0.0.0:${BARBS_PORT:-8095}:8095"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8095/healthz', timeout=4).status == 200 else 1)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+      start_interval: 5s
+    mem_limit: 128m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

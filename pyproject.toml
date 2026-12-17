@@ -1,0 +1,13 @@
+[project]
+name = "bards-barbs"
+version = "1.0.0"
+description = "Shakespearean insult and compliment generator"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
